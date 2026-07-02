@@ -716,3 +716,59 @@ class ExfiltrationChannel(CdpChannel):
         LOG.info(f"{self.class_name} stopped.")
 
         return self
+
+
+class LocalExfiltrationChannel(ExfiltrationChannel):
+    """
+    ExfiltrationChannel variant that attaches directly to an in-process
+    Playwright Page instead of opening a second CDP connection through a
+    VncChannel. Used as a fallback when no VncChannel is registered for the
+    requesting client (self-hosted/single-process deployments, or a VNC pixel
+    channel that never connected). Mirrors LocalExecutionChannel in
+    execution.py — same rationale, same shape.
+    """
+
+    def __init__(self, *, on_event: OnExfiltrationEvent, page: Page) -> None:
+        # bypass CdpChannel.__init__ / ExfiltrationChannel.__init__, both of
+        # which require a VncChannel
+        self.vnc_channel = None  # type: ignore[assignment]
+        self.browser = None
+        self.browser_context = page.context
+        self.page = page
+        self.pw = None
+        self.url = None
+
+        self.cdp_session: CDPSession | None = None
+        self.on_event = on_event
+        self._page_console_captures: weakref.WeakKeyDictionary[Page, PageConsoleCapture] = weakref.WeakKeyDictionary()
+        self._recent_console_event_fingerprints: dict[str, float] = {}
+        self._pending_event_tasks: set[asyncio.Task[None]] = set()
+        self._refresh_task: asyncio.Task | None = None
+        self._network_activity_count = 0
+        self._last_network_activity_emit = 0.0
+        self._network_activity_flush_task: asyncio.Task[None] | None = None
+        self._capture_paused = False
+        self._capture_seq = 0
+
+    @property
+    def identity(self) -> dict[str, t.Any]:
+        # Overrides CdpChannel.identity, which dereferences self.vnc_channel
+        # (None here). Use `page_url` (not `url`) to avoid colliding with
+        # log calls elsewhere that already pass `url=...`.
+        return {"local_exfiltration": True, "page_url": self.page.url if self.page else None}
+
+    async def connect(self, cdp_url: str | None = None) -> t.Self:
+        # We already hold a live in-process Page/BrowserContext; skip
+        # CdpChannel.connect(), which dereferences self.vnc_channel.
+        if self.cdp_session:
+            return self
+        if not self.page:
+            raise RuntimeError(f"{self.class_name} connect: no page available.")
+        self.cdp_session = await self.page.context.new_cdp_session(self.page)
+        return self
+
+    async def close(self) -> None:
+        # We don't own the page/context (borrowed from PERSISTENT_SESSIONS_MANAGER);
+        # stop() already handles teardown of everything we do own (CDP session,
+        # listeners, injected scripts). Do not touch browser/page lifecycle here.
+        return None

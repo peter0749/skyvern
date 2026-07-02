@@ -23,8 +23,15 @@ from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 from websockets.exceptions import ConnectionClosedError
 
-from skyvern.forge.sdk.routes.streaming.channels.execution import execution_for_message_channel
-from skyvern.forge.sdk.routes.streaming.channels.exfiltration import ExfiltratedEvent, ExfiltrationChannel
+from skyvern.forge.sdk.routes.streaming.channels.execution import (
+    execution_for_message_channel,
+    resolve_local_page_for_message_channel,
+)
+from skyvern.forge.sdk.routes.streaming.channels.exfiltration import (
+    ExfiltratedEvent,
+    ExfiltrationChannel,
+    LocalExfiltrationChannel,
+)
 from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES
 from skyvern.forge.sdk.routes.streaming.registries import (
     add_message_channel,
@@ -637,15 +644,11 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
                     await send_error(message.kind, "Failed to paste into browser.")
 
             case MessageKind.BEGIN_EXFILTRATION:
+                # vnc_channel may legitimately be None here (self-hosted/CDP-mode
+                # deployments, or a VNC pixel channel that hasn't connected /
+                # already died) — fall back to the in-process Page below, same
+                # pattern as execution_for_message_channel().
                 vnc_channel = get_vnc_channel(message_channel.client_id)
-
-                if not vnc_channel:
-                    LOG.error(
-                        f"{class_name} no vnc channel client found for message channel - cannot exfiltrate.",
-                        message=message,
-                        **message_channel.identity,
-                    )
-                    return
 
                 browser_session_id = (
                     message_channel.browser_session.persistent_browser_session_id
@@ -704,10 +707,51 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
                     if live_interpretation_browser_session_id:
                         interpretation_registry.ingest_events(live_interpretation_browser_session_id, events)
 
-                exfiltration_channel = await ExfiltrationChannel(
-                    on_event=on_event,
-                    vnc_channel=vnc_channel,
-                ).start()
+                # Prefer the local in-process Page when it's resolvable (single-process/
+                # self-hosted deployments): PERSISTENT_SESSIONS_MANAGER already holds a
+                # live handle to it, so no fresh CDP connection is needed at all. This
+                # matters beyond just avoiding an unnecessary round-trip - in CDP-streaming
+                # mode the persistent browser is launched with --remote-debugging-pipe
+                # (no TCP debugging port at all), so ExfiltrationChannel's VNC-backed path
+                # (which opens a brand new connect_over_cdp() TCP connection) cannot work
+                # in this topology regardless of which port/URL it's given. Only fall back
+                # to the VNC-backed path (a real remote CDP connection) when no local page
+                # is resolvable, i.e. genuinely remote-browser (K8s/ECS) topologies.
+                local_page_error: Exception | None = None
+                page = None
+                try:
+                    page = await resolve_local_page_for_message_channel(message_channel)
+                except Exception as exc:
+                    local_page_error = exc
+
+                if page is not None:
+                    LOG.info(
+                        f"{class_name} starting local exfiltration channel.",
+                        **message_channel.identity,
+                    )
+                    exfiltration_channel = await LocalExfiltrationChannel(
+                        on_event=on_event,
+                        page=page,
+                    ).start()
+                elif vnc_channel is not None:
+                    LOG.info(
+                        f"{class_name} no local page resolvable ({local_page_error}); "
+                        "starting VNC-backed exfiltration channel.",
+                        **message_channel.identity,
+                    )
+                    exfiltration_channel = await ExfiltrationChannel(
+                        on_event=on_event,
+                        vnc_channel=vnc_channel,
+                    ).start()
+                else:
+                    LOG.error(
+                        f"{class_name} no local page and no vnc channel client found - cannot exfiltrate.",
+                        message=message,
+                        error=str(local_page_error),
+                        **message_channel.identity,
+                    )
+                    await send_error(message.kind, "Failed to start recording: no live browser session found.")
+                    return
 
             case MessageKind.BROWSER_TABS:
                 await send(message)

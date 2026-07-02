@@ -360,11 +360,18 @@ async def loop_stream_vnc(vnc_channel: VncChannel) -> None:
         else:
             vnc_url = f"ws://{browser_session.ip_address}:{vnc_channel.vnc_port}"
     else:
-        # Last resort: parse browser_address hostname
+        # Last resort: parse browser_address hostname. Self-hosted/single-process
+        # deployments co-locate x11vnc+websockify with the API server itself
+        # (entrypoint-skyvern.sh) regardless of what browser_address reports —
+        # and verify.py deliberately blanks browser_address to "" when
+        # BROWSER_STREAMING_MODE=cdp, which previously produced the literal
+        # string "ws://None:{port}" here (urlparse("").hostname is None).
+        # Default to localhost, which is where x11vnc/websockify actually listen.
+        host = None
         browser_address = browser_session.browser_address
-        parsed_browser_address = urlparse(browser_address)
-        host = parsed_browser_address.hostname
-        vnc_url = f"ws://{host}:{vnc_channel.vnc_port}"
+        if browser_address:
+            host = urlparse(browser_address).hostname
+        vnc_url = f"ws://{host or 'localhost'}:{vnc_channel.vnc_port}"
 
     LOG.debug(
         f"{class_name} Connecting to vnc url.",
@@ -377,7 +384,20 @@ async def loop_stream_vnc(vnc_channel: VncChannel) -> None:
     if vnc_url.startswith("wss://") and vnc_channel.x_api_key:
         extra_headers["x-api-key"] = vnc_channel.x_api_key
 
-    async with websockets.connect(vnc_url, additional_headers=extra_headers) as novnc_ws:
+    try:
+        novnc_ws = await websockets.connect(vnc_url, additional_headers=extra_headers)
+    except Exception as exc:
+        LOG.error(
+            f"{class_name} Failed to connect to upstream VNC server; is x11vnc/websockify "
+            "running and reachable from the API server? (see entrypoint-skyvern.sh)",
+            vnc_url=vnc_url,
+            error=str(exc),
+            **vnc_channel.identity,
+        )
+        await vnc_channel.close(reason="vnc-upstream-unreachable")
+        return
+
+    async with novnc_ws:
 
         async def frontend_to_browser() -> None:
             nonlocal class_name

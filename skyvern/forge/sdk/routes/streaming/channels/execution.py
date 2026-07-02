@@ -287,6 +287,50 @@ class LocalExecutionChannel(ExecutionChannel):
         return None
 
 
+async def resolve_local_page_for_message_channel(message_channel: MessageChannel) -> Page:
+    """
+    Resolve the in-process Playwright Page backing a message channel's browser session.
+
+    Used when no VncChannel is registered for this client (e.g. self-hosted/
+    single-process deployments, or a VNC pixel channel that never connected/
+    died before this message arrived). Shared by execution_for_message_channel()
+    and the exfiltration (recording) fallback in message.py.
+    """
+
+    # Imports kept local to avoid a circular import (this module is imported by message.py,
+    # and the persistent sessions manager pulls in app/cloud bootstrapping).
+    from skyvern.forge import app
+    from skyvern.forge.sdk.routes.streaming.screencast import wait_for_browser_state
+
+    if message_channel.browser_session is None:
+        raise RuntimeError("resolve_local_page_for_message_channel: no browser session on message channel")
+
+    browser_session_id = message_channel.browser_session.persistent_browser_session_id
+
+    session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(
+        session_id=browser_session_id,
+        organization_id=message_channel.organization_id,
+    )
+    if session is None:
+        raise RuntimeError(f"resolve_local_page_for_message_channel: session {browser_session_id} not found")
+
+    browser_state = await wait_for_browser_state(
+        browser_session_id,
+        "browser_session",
+        organization_id=message_channel.organization_id,
+    )
+    if browser_state is None:
+        raise RuntimeError(
+            f"resolve_local_page_for_message_channel: browser state timeout for {browser_session_id}"
+        )
+
+    page = await browser_state.get_working_page()
+    if page is None:
+        raise RuntimeError(f"resolve_local_page_for_message_channel: no working page for {browser_session_id}")
+
+    return page
+
+
 @asynccontextmanager
 async def execution_for_message_channel(
     message_channel: MessageChannel,
@@ -306,35 +350,7 @@ async def execution_for_message_channel(
             yield execute
         return
 
-    # Imports kept local to avoid a circular import (this module is imported by message.py,
-    # and the persistent sessions manager pulls in app/cloud bootstrapping).
-    from skyvern.forge import app
-    from skyvern.forge.sdk.routes.streaming.screencast import wait_for_browser_state
-
-    if message_channel.browser_session is None:
-        raise RuntimeError("execution_for_message_channel: no browser session on message channel")
-
-    browser_session_id = message_channel.browser_session.persistent_browser_session_id
-
-    session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(
-        session_id=browser_session_id,
-        organization_id=message_channel.organization_id,
-    )
-    if session is None:
-        raise RuntimeError(f"execution_for_message_channel: session {browser_session_id} not found")
-
-    browser_state = await wait_for_browser_state(
-        browser_session_id,
-        "browser_session",
-        organization_id=message_channel.organization_id,
-    )
-    if browser_state is None:
-        raise RuntimeError(f"execution_for_message_channel: browser state timeout for {browser_session_id}")
-
-    page = await browser_state.get_working_page()
-    if page is None:
-        raise RuntimeError(f"execution_for_message_channel: no working page for {browser_session_id}")
-
+    page = await resolve_local_page_for_message_channel(message_channel)
     yield LocalExecutionChannel(page=page)
 
 

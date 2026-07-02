@@ -108,8 +108,33 @@ echo "Starting x11vnc on display :99..."
 mkdir -p /data/log
 x11vnc -display :99 -forever -nopw -shared -rfbport 5900 -bg -o /dev/null 2>/data/log/x11vnc.err
 
+# Wait for x11vnc to bind its port before starting websockify. Non-fatal:
+# CDP-mode/screencast deployments don't need VNC to boot, so we only warn
+# (not exit 1) if it never comes up, unlike the Xvfb check above.
+for i in $(seq 1 10); do
+  (exec 3<>"/dev/tcp/127.0.0.1/5900") 2>/dev/null && exec 3>&- && break
+  echo "Waiting for x11vnc to bind port 5900 (attempt $i/10)..."
+  sleep 1
+done
+if ! (exec 3<>"/dev/tcp/127.0.0.1/5900") 2>/dev/null; then
+  echo "WARNING: x11vnc did not bind port 5900 after 10 attempts; VNC streaming will be unavailable. See /data/log/x11vnc.err"
+else
+  exec 3>&-
+fi
+
 echo "Starting websockify on port 6080 -> localhost:5900..."
 websockify 6080 localhost:5900 --daemon
+
+for i in $(seq 1 10); do
+  (exec 3<>"/dev/tcp/127.0.0.1/6080") 2>/dev/null && exec 3>&- && break
+  echo "Waiting for websockify to bind port 6080 (attempt $i/10)..."
+  sleep 1
+done
+if ! (exec 3<>"/dev/tcp/127.0.0.1/6080") 2>/dev/null; then
+  echo "WARNING: websockify did not bind port 6080 after 10 attempts; VNC streaming will be unavailable."
+else
+  exec 3>&-
+fi
 
 python run_streaming.py > /dev/null &
 
