@@ -71,7 +71,6 @@ function EdgeWithAddButton({
   const sourceNode = nodes.find((node) => node.id === source);
 
   const processRecordingMutation = useProcessRecordingMutation({
-    browserSessionId: settingsStore.browserSessionId,
     onSuccess: (result) => {
       setRecordedBlocks(result, {
         previous: source,
@@ -150,12 +149,32 @@ function EdgeWithAddButton({
     }
   };
 
-  const onEndRecord = () => {
+  const onEndRecord = async () => {
+    // Snapshot (and flush) everything mutationFn needs *before*
+    // setIsRecording(false): that call flips StreamPresenter from the
+    // VNC-backed BrowserStream to BrowserSessionStream, unmounting
+    // BrowserStream — whose cleanup unconditionally calls
+    // recordingStore.reset(), wiping pendingEvents/compressedChunks and
+    // resetting settingsStore.browserSessionId. Reading any of this after
+    // the unmount (or via a closure/ref re-read later) risks observing
+    // already-cleared state instead of the real recording data.
+    const browserSessionId = settingsStore.browserSessionId;
+    const capturedWorkflowPermanentId = workflowPermanentId;
+    const eventCount = recordingStore.getEventCount();
+    const secondsRecording = recordingStore.getSecondsRecording();
+    const compressedChunks = await recordingStore.getCompressedChunks();
+
     if (recordingStore.isRecording) {
       recordingStore.setIsRecording(false);
     }
 
-    processRecordingMutation.mutate();
+    processRecordingMutation.mutate({
+      browserSessionId,
+      workflowPermanentId: capturedWorkflowPermanentId,
+      eventCount,
+      compressedChunks,
+      secondsRecording,
+    });
   };
 
   const onUploadSOP = () => {
